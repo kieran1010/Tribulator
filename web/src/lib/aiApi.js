@@ -104,13 +104,26 @@ async function callClaude({ prompt, tools, effort = 'medium' }) {
   return { text, blocks };
 }
 
+// Items 2-4 of a paper summary, the same whether it is drafted from the
+// abstract or from the full text.
+const SUMMARY_SHORT_FIELDS = `2. ONE-SENTENCE SUMMARY: A single sentence (max 25 words) capturing the most important clinical takeaway.
+3. SUBJECT: 2-4 words describing the subject area (e.g. "Airway management", "Sepsis resuscitation", "Regional anaesthesia", "ICU sedation").
+4. TAGS: Choose all appropriate tags from this list, and ONLY this list: ${TAGS.join(', ')}. Return as a JSON array. Do not add or infer any tags outside this list.`;
+
+function toSummary(parsed) {
+  return {
+    subject: parsed.subject || '',
+    oneLineSummary: parsed.oneLineSummary || '',
+    fullSummary: parsed.fullSummary || '',
+    tags: Array.isArray(parsed.tags) ? parsed.tags.filter(t => TAGS.includes(t)) : [],
+  };
+}
+
 export async function fetchAISummary(trial, abstract) {
   const prompt = `You are a clinical expert in anaesthesia and critical care. Given the following published clinical trial, provide four things for a practising clinician:
 
 1. FULL SUMMARY: A 5-6 sentence summary covering what was studied, the methodology, key findings, clinical relevance, and any important caveats or limitations.
-2. ONE-SENTENCE SUMMARY: A single sentence (max 25 words) capturing the most important clinical takeaway.
-3. SUBJECT: 2-4 words describing the subject area (e.g. "Airway management", "Sepsis resuscitation", "Regional anaesthesia", "ICU sedation").
-4. TAGS: Choose all appropriate tags from this list, and ONLY this list: ${TAGS.join(', ')}. Return as a JSON array. Do not add or infer any tags outside this list.
+${SUMMARY_SHORT_FIELDS}
 
 Respond in this exact JSON format with no other text:
 {
@@ -126,13 +139,58 @@ Published: ${trial.pubdate}
 Abstract: ${abstract || 'Not available'}`;
 
   const { text } = await callClaude({ prompt });
+  return toSummary(parseJsonReply(text || '{}'));
+}
+
+// For a paper with no published abstract (an executive summary, editorial or
+// letter): reads its full text at `url`, usually its doi.org link, and
+// summarises that. Throws, with a reason fit to show, when the full text
+// can't be read (paywall, login, a page with only the citation), so the
+// caller can fall back to a title-only summary and say so.
+export async function fetchAISummaryFromFullText(trial, url) {
+  const prompt = `You are a clinical expert in anaesthesia and critical care. The paper below has no published abstract. Use the web_fetch tool to read its full text exactly once: ${url}
+
+Title: ${trial.title}
+Journal: ${trial.journal}
+Published: ${trial.pubdate}
+
+Rules:
+- Base everything ONLY on the text of the fetched page. Do not use prior knowledge about the paper, its authors or its publisher.
+- If the fetched page does not contain the full text of this paper (for example a paywall, a login page, a page showing only the title and citation, or a different article), reply with {"readable": false, "reason": "..."} and nothing else.
+
+Provide four things for a practising clinician:
+
+1. FULL SUMMARY: A 5-6 sentence summary. Say what kind of paper it is (e.g. guideline, narrative review, editorial, report of an original study), then its main findings or recommendations, their clinical relevance, and any important caveats or limitations. Only mention methods or results if the text describes them.
+${SUMMARY_SHORT_FIELDS}
+
+Respond in this exact JSON format with no other text:
+{
+  "readable": true,
+  "fullSummary": "...",
+  "oneLineSummary": "...",
+  "subject": "...",
+  "tags": ["..."]
+}`;
+
+  const { text, blocks } = await callClaude({
+    prompt,
+    tools: [{ type: 'web_fetch_20250910', name: 'web_fetch', max_uses: 2, max_content_tokens: 60000 }],
+  });
+
+  // As with importWebSource: only a reply backed by a page the tool actually
+  // fetched is trusted, so nothing is summarised from memory of the paper.
+  const results = blocks.filter(b => b.type === 'web_fetch_tool_result');
+  const fetched = results.map(b => b.content).filter(c => c?.type === 'web_fetch_result');
+  if (fetched.length === 0) {
+    const error = results.map(b => b.content).find(c => c?.error_code);
+    throw new Error(error ? fetchErrorMessage(error.error_code) : 'The page could not be read.');
+  }
+
   const parsed = parseJsonReply(text || '{}');
-  return {
-    subject: parsed.subject || '',
-    oneLineSummary: parsed.oneLineSummary || '',
-    fullSummary: parsed.fullSummary || '',
-    tags: Array.isArray(parsed.tags) ? parsed.tags.filter(t => TAGS.includes(t)) : [],
-  };
+  if (parsed.readable === false) {
+    throw new Error(parsed.reason ? `${parsed.reason.replace(/\.?\s*$/, '')}.` : 'The page did not show the full text.');
+  }
+  return toSummary(parsed);
 }
 
 // Natural-language search over a user's own saved library. Sends only the
