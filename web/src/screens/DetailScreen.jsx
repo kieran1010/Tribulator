@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { fetchFullDetails } from '../lib/pubmedApi';
-import { fetchAISummary, importWebSource } from '../lib/aiApi';
+import { fetchFullDetails, extractDoi } from '../lib/pubmedApi';
+import { fetchAISummary, fetchAISummaryFromFullText, importWebSource } from '../lib/aiApi';
 import { isWebSourceUrl } from '../lib/webSource';
 import { buildVancouverReference, getJournalQuartile, classifyPublicationType } from '../lib/format';
 import { isAiEnabled } from '../lib/storage';
@@ -33,6 +33,8 @@ export default function DetailScreen() {
   const [aiSummary, setAiSummary] = useState(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState(null);
+  // What a summary drafted without an abstract was based on, shown beneath it.
+  const [aiNote, setAiNote] = useState(null);
 
   useEffect(() => {
     if (!trial) {
@@ -122,12 +124,24 @@ export default function DetailScreen() {
   const handleSummarise = async () => {
     setAiLoading(true);
     setAiError(null);
+    setAiNote(null);
     try {
-      // A web source is re-read rather than summarised from an abstract it
-      // doesn't have.
-      const summary = isWebSource
-        ? (await importWebSource(trial.url)).summary
-        : await fetchAISummary(trial, details?.abstract);
+      let summary;
+      if (isWebSource) {
+        // A web source is re-read rather than summarised from an abstract it
+        // doesn't have.
+        summary = (await importWebSource(trial.url)).summary;
+      } else if (fullTextUrl) {
+        try {
+          summary = await fetchAISummaryFromFullText(trial, fullTextUrl);
+          setAiNote('This article has no abstract, so this summary was drafted from its full text.');
+        } catch (e) {
+          summary = await fetchAISummary(trial, '');
+          setAiNote(`Couldn't read the full text: ${e.message} This summary is based on the title only, so treat it with caution.`);
+        }
+      } else {
+        summary = await fetchAISummary(trial, details?.abstract);
+      }
       setAiSummary(summary);
       if (savedPaper) {
         const updated = { ...savedPaper, ...summary };
@@ -147,6 +161,13 @@ export default function DetailScreen() {
   // A summary drafted from a file (or a record with nothing but a title) can't
   // be redone here; the title alone would make a worse one.
   const canRegenerate = hasRegistryRecord || isWebSource || !!details?.abstract;
+  // PubMed gives the DOI as "doi: 10..." (sometimes after a "pii:"), CrossRef
+  // bare; extractDoi copes with both.
+  const doi = extractDoi(details?.doi);
+  const fullTextLink = doi ? `https://doi.org/${doi}` : null;
+  // A registry record with no abstract is summarised from its full text
+  // instead, when there's a DOI to find it by.
+  const fullTextUrl = hasRegistryRecord && !detailsLoading && !details?.abstract ? fullTextLink : null;
   const studyLink = trial.pubmedId ? `https://pubmed.ncbi.nlm.nih.gov/${trial.pubmedId}/` : trial.url;
   const journal = trial.journal || details?.journal;
   const pubdate = trial.pubdate || details?.pubdate;
@@ -223,8 +244,21 @@ export default function DetailScreen() {
               WebkitLineClamp: abstractExpanded ? 'unset' : 5,
             }}
           >
-            {details?.abstract || 'No abstract available.'}
+            {details?.abstract || (trial.pubmedId
+              ? 'PubMed has no abstract for this article. Usually that is because none was published, as is common for editorials, letters and guideline summaries.'
+              : 'CrossRef has no abstract for this article.')}
           </p>
+          {!details?.abstract && fullTextLink && (
+            <>
+              <a href={fullTextLink} target="_blank" rel="noreferrer" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 0' }}>
+                <ExternalLinkIcon width={16} height={16} />
+                Read the full text
+              </a>
+              {isAiEnabled() && (
+                <p className="hint" style={{ margin: 0 }}>The AI summary will read the full text instead, if it is free to read.</p>
+              )}
+            </>
+          )}
           {details?.abstract && (
             <button type="button" className="btn btn-ghost" onClick={() => setAbstractExpanded(e => !e)}>
               {abstractExpanded ? 'Show less' : 'Show more'}
@@ -241,7 +275,9 @@ export default function DetailScreen() {
       <p className="section-title"><SparklesIcon width={16} height={16} /> AI Clinical Summary</p>
 
       {!aiSummary && !aiLoading && isAiEnabled() && (
-        <button type="button" className="btn btn-outline" onClick={handleSummarise}>
+        // Waits for the abstract: a summary started before it arrives is
+        // drafted from the title alone, and skips reading the full text.
+        <button type="button" className="btn btn-outline" onClick={handleSummarise} disabled={detailsLoading}>
           Generate AI Summary
         </button>
       )}
@@ -253,7 +289,9 @@ export default function DetailScreen() {
       {aiLoading && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}>
           <div className="spinner" />
-          <span className="hint">{isWebSource ? 'Re-reading the page...' : 'Generating clinical summary...'}</span>
+          <span className="hint">
+            {isWebSource ? 'Re-reading the page...' : fullTextUrl ? 'Reading the full text...' : 'Generating clinical summary...'}
+          </span>
         </div>
       )}
 
@@ -285,6 +323,8 @@ export default function DetailScreen() {
             <p style={{ fontSize: 10, fontWeight: 800, letterSpacing: 1, color: 'var(--muted)', margin: '0 0 6px' }}>FULL SUMMARY</p>
             <p style={{ margin: 0, lineHeight: 1.6, color: 'var(--teal)' }}>{aiSummary.fullSummary}</p>
           </div>
+
+          {aiNote && <p className="hint" style={{ marginTop: 0 }}>{aiNote}</p>}
 
           {isAiEnabled() && (
             <div style={{ textAlign: 'right' }}>
