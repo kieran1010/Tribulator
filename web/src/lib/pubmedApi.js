@@ -161,9 +161,13 @@ const EMBEDDED_DOI_PATTERN = /\b10\.\d{4,9}\/[^\s"'<>]+/;
 export function extractDoi(text) {
   const match = (text || '').match(EMBEDDED_DOI_PATTERN);
   if (!match) return null;
+  // Some publisher links run the title straight on after the DOI with a tilde
+  // (Ovid: .../fulltext/10.1213/ane.0000000000007816~fifth-consensus-...).
+  // Real DOIs essentially never contain one, so everything from it is a slug.
+  let doi = match[0].split('~')[0];
   // Trim sentence punctuation the reference put after the DOI, and a closing
   // bracket that belongs to the surrounding text rather than the DOI itself.
-  let doi = match[0].replace(/[.,;:]+$/, '');
+  doi = doi.replace(/[.,;:]+$/, '');
   if (doi.endsWith(')') && !doi.includes('(')) doi = doi.slice(0, -1);
   return doi;
 }
